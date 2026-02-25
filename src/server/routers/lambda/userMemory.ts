@@ -26,6 +26,7 @@ import { serverDatabase } from '@/libs/trpc/lambda/middleware';
 import { parseMemoryExtractionConfig } from '@/server/globalConfig/parseMemoryExtractionConfig';
 import {
   buildWorkflowPayloadInput,
+  MemoryExtractionExecutor,
   MemoryExtractionWorkflowService,
   normalizeMemoryExtractionPayload,
 } from '@/server/services/memory/userMemory/extract';
@@ -266,24 +267,69 @@ export const userMemoryRouter = router({
       const { webhook, upstashWorkflowExtraHeaders } = parseMemoryExtractionConfig();
       const baseUrl = webhook.baseUrl || appEnv.INTERNAL_APP_URL || appEnv.APP_URL;
 
+      const hasQStash = !!process.env.QSTASH_TOKEN;
+
       try {
-        await MemoryExtractionWorkflowService.triggerProcessUsers(
-          buildWorkflowPayloadInput(
-            normalizeMemoryExtractionPayload({
-              asyncTaskId: taskId,
-              baseUrl,
-              forceAll: false,
-              forceTopics: false,
-              fromDate: input.fromDate,
-              mode: 'workflow',
-              sources: [MemorySourceType.ChatTopic],
-              toDate: input.toDate,
-              userIds: [ctx.userId],
-              userInitiated: true,
-            }),
-          ),
-          { extraHeaders: upstashWorkflowExtraHeaders },
-        );
+        if (hasQStash) {
+          await MemoryExtractionWorkflowService.triggerProcessUsers(
+            buildWorkflowPayloadInput(
+              normalizeMemoryExtractionPayload({
+                asyncTaskId: taskId,
+                baseUrl,
+                forceAll: false,
+                forceTopics: false,
+                fromDate: input.fromDate,
+                mode: 'workflow',
+                sources: [MemorySourceType.ChatTopic],
+                toDate: input.toDate,
+                userIds: [ctx.userId],
+                userInitiated: true,
+              }),
+            ),
+            { extraHeaders: upstashWorkflowExtraHeaders },
+          );
+        } else {
+          // Direct mode fallback: no QStash needed
+          const topicResults = await ctx.topicModel.listTopicsForMemoryExtractor({
+            endDate: input.toDate,
+            ignoreExtracted: false,
+            startDate: input.fromDate,
+          });
+          const topicIds = topicResults.map((t: { id: string }) => t.id);
+
+          const params = normalizeMemoryExtractionPayload({
+            asyncTaskId: taskId,
+            baseUrl,
+            forceAll: false,
+            forceTopics: false,
+            fromDate: input.fromDate,
+            mode: 'direct',
+            sources: [MemorySourceType.ChatTopic],
+            toDate: input.toDate,
+            topicIds,
+            userIds: [ctx.userId],
+            userInitiated: true,
+          });
+
+          // Run extraction asynchronously (don't await — let it run in background)
+          MemoryExtractionExecutor.create().then(async (executor) => {
+            try {
+              await executor.runDirect(params);
+              await ctx.asyncTaskModel.update(taskId, {
+                status: AsyncTaskStatus.Success,
+              });
+            } catch (err) {
+              console.error('[memory-extraction] direct mode failed', err);
+              await ctx.asyncTaskModel.update(taskId, {
+                error: new AsyncTaskError(
+                  AsyncTaskErrorType.TaskTriggerError,
+                  'Memory extraction failed: ' + (err as Error).message,
+                ),
+                status: AsyncTaskStatus.Error,
+              });
+            }
+          });
+        }
       } catch (error) {
         await ctx.asyncTaskModel.update(taskId, {
           error: new AsyncTaskError(

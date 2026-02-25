@@ -269,7 +269,15 @@ const findLastMessageIdRecursive = (node: UIChatMessage | undefined): string | u
     return (node as any).lastMessageId;
   }
 
-  // Priority 4: Return self ID
+  // Priority 4: For tasks/groupTasks virtual messages, return the last task message ID
+  if ((node.role === 'tasks' || node.role === 'groupTasks') && 'tasks' in node) {
+    const tasks = (node as any).tasks;
+    if (Array.isArray(tasks) && tasks.length > 0) {
+      return tasks.at(-1)?.id;
+    }
+  }
+
+  // Priority 5: Return self ID
   return node.id;
 };
 
